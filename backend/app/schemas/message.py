@@ -2,7 +2,20 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1)
+
+    @field_validator("question")
+    @classmethod
+    def validate_question(cls, question: str) -> str:
+        if not question.strip():
+            raise ValueError("Question must contain non-whitespace text.")
+        return question
 
 
 class MessageSourceCreate(BaseModel):

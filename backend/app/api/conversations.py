@@ -8,16 +8,20 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
 from app.core.database import get_db
+from app.embeddings.embedding_service import EmbeddingInputTooLongError
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.user import User
+from app.retrieval.dense_retriever import ProjectNotReadyError
+from app.retrieval.reranker import RerankerInputTooLongError
 from app.schemas.conversation import (
     BranchCreate,
     ConversationCreate,
     ConversationResponse,
     ConversationUpdate,
 )
-from app.schemas.message import MessageResponse
+from app.schemas.message import ChatRequest, MessageResponse
+from app.services.chat_service import ChatResponse, process_chat_message
 from app.services.conversation_service import (
     ConversationBranchNotAllowedError,
     ConversationNotFoundError,
@@ -31,6 +35,7 @@ from app.services.conversation_service import (
     update_conversation,
 )
 from app.services.message_service import (
+    InvalidMessageError,
     MessageNotFoundError,
     get_conversation_messages,
     get_message,
@@ -250,6 +255,50 @@ def list_conversation_branches(
         ) from exc
     except SQLAlchemyError:
         _raise_database_error("branch listing")
+
+
+@router.post("/{conversation_id}/chat", response_model=ChatResponse)
+def chat(
+    project_id: UUID,
+    conversation_id: UUID,
+    chat_request: ChatRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> ChatResponse:
+    """Send a question and return the saved conversation turn."""
+    try:
+        # Authentication uses this session. Capture the ID before rollback expires the user.
+        user_id = current_user.id
+        db.rollback()
+        return process_chat_message(
+            db, user_id, project_id, conversation_id, chat_request.question,
+        )
+    except (ProjectNotFoundError, ConversationNotFoundError, MessageNotFoundError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found.",
+        ) from None
+    except ProjectNotReadyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Project is not ready for chat.",
+        ) from None
+    except (InvalidMessageError, ConversationBranchNotAllowedError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Chat request could not be processed for this conversation.",
+        ) from None
+    except (EmbeddingInputTooLongError, RerankerInputTooLongError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Chat input exceeds the supported length.",
+        ) from None
+    except Exception as exc:
+        logger.error("Chat operation failed (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Chat operation could not be completed.",
+        ) from None
 
 
 @router.get(

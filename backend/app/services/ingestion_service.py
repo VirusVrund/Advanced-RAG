@@ -48,6 +48,10 @@ class ActiveIngestionJobExistsError(IngestionError):
     """Raised when a project already has a queued or processing ingestion job."""
 
 
+class ProjectAlreadyIndexedError(IngestionError):
+    """Raised when a project is ready or has previously completed ingestion."""
+
+
 class InvalidIngestionJobTransitionError(IngestionError):
     """Raised when a job cannot transition from its current status."""
 
@@ -144,9 +148,21 @@ def _rollback(db: Session) -> None:
 
 
 def create_ingestion_job(db: Session, project_id: UUID) -> IngestionJob:
-    """Queue an ingestion job when its project has a valid stored source."""
+    """Queue initial ingestion or an eligible retry for a stored source."""
     try:
         project = _lock_project(db, project_id)
+        if project.status == "ready" or db.scalar(
+            select(IngestionJob.id)
+            .where(
+                IngestionJob.project_id == project.id,
+                IngestionJob.status == "completed",
+            )
+            .limit(1)
+        ) is not None:
+            raise ProjectAlreadyIndexedError(
+                "A successfully indexed project cannot be ingested again."
+            )
+
         active_job_id = db.scalar(
             select(IngestionJob.id)
             .where(

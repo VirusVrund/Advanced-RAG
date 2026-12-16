@@ -4,6 +4,7 @@ from uuid import UUID
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     HTTPException,
@@ -15,15 +16,20 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
+from app.ingestion.pipeline import run_ingestion_pipeline
 from app.models.ingestion_job import IngestionJob
 from app.models.project import Project
 from app.models.user import User
 from app.schemas.project import ProjectCreate, ProjectResponse, ProjectUpdate
 from app.schemas.ingestion_job import IngestionJobResponse
 from app.services.ingestion_service import (
+    ActiveIngestionJobExistsError,
     IngestionJobNotFoundError,
     IngestionProjectNotFoundError,
+    IngestionSourceNotFoundError,
+    ProjectAlreadyIndexedError,
+    create_ingestion_job,
     get_ingestion_job,
     get_project_ingestion_jobs,
 )
@@ -382,6 +388,53 @@ def sync_github(
         ) from None
     except SQLAlchemyError:
         _raise_database_error("GitHub synchronization")
+
+
+def _run_ingestion_in_background(job_id: UUID, user_id: UUID) -> None:
+    """Run synchronous ingestion in FastAPI's thread pool with its own session."""
+    try:
+        with SessionLocal() as db:
+            run_ingestion_pipeline(db, job_id, user_id=user_id)
+    except Exception:
+        logger.exception("Background ingestion failed for job %s.", job_id)
+
+
+@router.post(
+    "/{project_id}/ingest",
+    response_model=IngestionJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def ingest_project(
+    project_id: UUID,
+    background_tasks: BackgroundTasks,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> IngestionJobResponse:
+    user_id = current_user.id
+    try:
+        project = get_project(db, user_id, project_id)
+        job = create_ingestion_job(db, project.id)
+        response = IngestionJobResponse.model_validate(job)
+    except (ProjectNotFoundError, IngestionProjectNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found.",
+        ) from exc
+    except (ProjectAlreadyIndexedError, ActiveIngestionJobExistsError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except IngestionSourceNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except SQLAlchemyError:
+        _raise_database_error("ingestion job creation")
+
+    background_tasks.add_task(_run_ingestion_in_background, response.id, user_id)
+    return response
 
 
 @router.get(

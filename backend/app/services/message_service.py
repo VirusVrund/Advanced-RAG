@@ -66,8 +66,11 @@ def create_message(
     conversation_id: UUID,
     role: str,
     content: str,
+    *,
+    commit: bool = True,
+    created_at: datetime | None = None,
 ) -> Message:
-    """Store an internal user or assistant message and update conversation activity."""
+    """Store a message, or flush it into a transaction managed by the caller."""
     try:
         conversation = _get_owned_conversation(
             db, user_id, project_id, conversation_id, lock=True
@@ -84,13 +87,19 @@ def create_message(
             role=role,
             content=content,
         )
+        if created_at is not None:
+            message.created_at = created_at
         conversation.updated_at = datetime.now(timezone.utc)
         db.add(message)
-        db.commit()
-        db.refresh(message)
+        if commit:
+            db.commit()
+            db.refresh(message)
+        else:
+            db.flush()
         return message
     except Exception:
-        db.rollback()
+        if commit:
+            db.rollback()
         raise
 
 
@@ -141,8 +150,10 @@ def add_message_sources(
     conversation_id: UUID,
     message_id: UUID,
     sources: Sequence[MessageSourceCreate],
+    *,
+    commit: bool = True,
 ) -> list[MessageSource]:
-    """Associate internal citations with an assistant message in an owned conversation."""
+    """Associate citations with an assistant message, optionally deferring the commit."""
     try:
         conversation = _get_owned_conversation(
             db, user_id, project_id, conversation_id, lock=True
@@ -167,10 +178,14 @@ def add_message_sources(
             for source in sources
         ]
         db.add_all(message_sources)
-        db.commit()
-        for source in message_sources:
-            db.refresh(source)
+        if commit:
+            db.commit()
+            for source in message_sources:
+                db.refresh(source)
+        else:
+            db.flush()
         return message_sources
     except Exception:
-        db.rollback()
+        if commit:
+            db.rollback()
         raise

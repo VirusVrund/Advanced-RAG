@@ -92,11 +92,15 @@ def get_projects(db: Session, user_id: UUID) -> list[Project]:
     return list(db.scalars(statement).all())
 
 
-def get_project(db: Session, user_id: UUID, project_id: UUID) -> Project:
+def get_project(
+    db: Session, user_id: UUID, project_id: UUID, *, lock: bool = False,
+) -> Project:
     statement = select(Project).where(
         Project.id == project_id,
         Project.user_id == user_id,
     )
+    if lock:
+        statement = statement.with_for_update().execution_options(populate_existing=True)
     project = db.scalar(statement)
     if project is None:
         raise ProjectNotFoundError("Project not found.")
