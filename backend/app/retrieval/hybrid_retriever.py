@@ -8,6 +8,8 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.services.project_lifecycle import revision_reader
+
 from app.embeddings.vector_store import VectorStore, validate_top_k
 from app.retrieval import dense_retriever, sparse_retriever
 
@@ -38,6 +40,7 @@ def _first_match_by_id(matches: Sequence[_Match]) -> dict[str, _Match]:
     return by_id
 
 
+@revision_reader
 def retrieve(
     db: Session,
     *,
@@ -52,6 +55,7 @@ def retrieve(
     sparse_weight: float = 1.0,
     vector_store: VectorStore | None = None,
     sparse: sparse_retriever.SparseRetriever | None = None,
+    file_path: str | None = None,
 ) -> list[HybridRetrievalResult]:
     """Run both retrievers and fuse their results by vector ID.
 
@@ -68,7 +72,7 @@ def retrieve(
 
     dense_matches = dense_retriever.retrieve(
         db, user_id=user_id, project_id=project_id, query=query,
-        top_k=dense_top_k, vector_store=vector_store,
+        top_k=dense_top_k, vector_store=vector_store, file_path=file_path,
     )
     if sparse is not None:
         search_sparse = sparse.retrieve
@@ -78,6 +82,7 @@ def retrieve(
         search_sparse = sparse_retriever.retrieve
     sparse_matches = search_sparse(
         db, user_id=user_id, project_id=project_id, query=query, top_k=sparse_top_k,
+        file_path=file_path,
     )
 
     dense_by_id = _first_match_by_id(dense_matches)

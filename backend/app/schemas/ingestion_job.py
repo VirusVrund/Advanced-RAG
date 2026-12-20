@@ -9,6 +9,9 @@ class IngestionJobResponse(BaseModel):
 
     id: UUID
     project_id: UUID
+    kind: str
+    target_revision: str | None
+    cleanup_pending: bool
     status: str
     total_files: int
     processed_files: int

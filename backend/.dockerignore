@@ -1,0 +1,39 @@
+# Local Python environments
+venv/
+.venv/
+env/
+
+# Python bytecode and development caches
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.tox/
+**/.nox/
+**/.coverage
+**/.coverage.*
+**/htmlcov/
+
+# Local environment settings and secrets; keep example templates
+**/.env
+**/.env.*
+!**/.env.example
+
+# Backend-local application data and model download caches
+storage/
+chroma/
+.cache/
+huggingface/
+models--*/
+
+# Editor settings and Git metadata
+**/.idea/
+**/.vscode/
+**/*.code-workspace
+**/.git
+
+# Logs and rotated logs
+**/logs/
+**/*.log
+**/*.log.*

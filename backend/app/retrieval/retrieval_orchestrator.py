@@ -6,6 +6,8 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.services.project_lifecycle import revision_reader
+
 from app.embeddings.vector_store import VectorStore, validate_top_k
 from app.retrieval import hybrid_retriever, reranker, sparse_retriever
 from app.retrieval.coverage_checker import CoverageResult, check_coverage
@@ -104,6 +106,7 @@ def _merge_evidence(
     )
 
 
+@revision_reader
 def run_retrieval_orchestrator(
     db: Session,
     *,
@@ -179,6 +182,7 @@ def run_retrieval_orchestrator(
         matches = hybrid_retriever.retrieve(
             db, user_id=user_id, project_id=project_id, query=follow_up.query,
             top_k=candidates_per_additional_query, vector_store=vector_store, sparse=sparse,
+            file_path=plan.file_path,
         )
         for match in matches:
             if match.vector_id in seen_ids:

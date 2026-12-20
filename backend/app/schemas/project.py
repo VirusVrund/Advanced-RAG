@@ -5,6 +5,18 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class RevisionAvailabilityResponse(BaseModel):
+    active_revision: str
+    latest_revision: str
+    update_available: bool
+
+
+class IndexedFileResponse(BaseModel):
+    file_path: str
+    language: str | None = None
+    file_category: str | None = None
+
+
 class ProjectCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

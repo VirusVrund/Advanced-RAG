@@ -22,7 +22,7 @@ class Project(Base):
             name="ck_projects_mode_source_type",
         ),
         CheckConstraint(
-            "status IN ('pending', 'processing', 'ready', 'failed')",
+            "status IN ('pending', 'processing', 'ready', 'failed', 'deleting')",
             name="ck_projects_status",
         ),
     )
@@ -40,6 +40,7 @@ class Project(Base):
     mode: Mapped[str] = mapped_column(String(30), nullable=False)
     source_type: Mapped[str] = mapped_column(String(30), nullable=False)
     source_location: Mapped[str] = mapped_column(Text, nullable=False)
+    active_generation: Mapped[UUID | None] = mapped_column(nullable=True)
     source_revision: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(30), nullable=False)
     created_at: Mapped[datetime] = mapped_column(

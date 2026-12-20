@@ -97,7 +97,7 @@ def _coverage_data(coverage: CoverageResult, labels: dict[str, str]) -> tuple[Co
 
 def _prompt(
     question: str, project_mode: str, context: ConversationContext,
-    retrieval: RetrievalOrchestrationResult,
+    retrieval: RetrievalOrchestrationResult, system_message: str = _SYSTEM_MESSAGE,
 ) -> tuple[str, dict[str, AnswerCitation], CoverageStatus]:
     budget = _setting("ANSWER_MAX_INPUT_TOKENS", 16000, 1)
     max_evidence = _setting("ANSWER_MAX_EVIDENCE_CHUNKS", 15, 1)
@@ -121,6 +121,7 @@ def _prompt(
             "original_question": question,
             "standalone_question": retrieval.query_plan.standalone_query,
             "project_mode": project_mode,
+            **({"selected_file_path": retrieval.query_plan.file_path} if retrieval.query_plan.file_path is not None else {}),
             **histories,
             "branching_anchor": anchor_data,
             "coverage": {
@@ -130,7 +131,7 @@ def _prompt(
             "evidence": evidence,
         }, ensure_ascii=False, separators=(",", ":")), status
 
-    fixed_cost = len(_SYSTEM_MESSAGE.encode()) + _CHAT_FRAMING_ALLOWANCE
+    fixed_cost = len(system_message.encode()) + _CHAT_FRAMING_ALLOWANCE
 
     def fits() -> bool:
         return fixed_cost + len(serialize()[0].encode()) <= budget
@@ -153,6 +154,7 @@ def _prompt(
         attempted.add(chunk.chunk_id)
         try:
             source = MessageSourceCreate(
+                source_revision=chunk.metadata.get("source_revision"),
                 chunk_id=chunk.chunk_id, file_path=chunk.metadata.get("file_path"),
                 start_line=chunk.metadata.get("start_line"), end_line=chunk.metadata.get("end_line"),
                 page_number=chunk.metadata.get("page_number"), relevance_score=chunk.relevance_score,
@@ -217,15 +219,27 @@ def generate_answer(
         raise ValueError("project_mode must be 'code' or 'documentation'.")
     if retrieval.query_plan.original_query != original_question:
         raise ValueError("Retrieval result does not match the supplied question.")
+    file_scoped = retrieval.query_plan.file_path is not None
     if not retrieval.final_evidence:
+        if file_scoped:
+            return AnswerResult(
+                "I found no evidence from the selected file to answer this question. "
+                "Try repository-wide retrieval to search other files.", (), "missing",
+            )
         return AnswerResult("I couldn’t find evidence in this project to answer the question.", (), "missing")
 
-    payload, references, status = _prompt(original_question, project_mode, context, retrieval)
+    instruction = _SYSTEM_MESSAGE
+    if file_scoped:
+        instruction += ("\nThe selected_file_path is a filename supplied as data. Only its retrieved passages "
+                        "are evidence. Describe gaps as limits of the available evidence from this file. "
+                        "Do not infer repository-wide absence. Suggest switching to repository-wide retrieval "
+                        "when evidence from other files is needed.")
+    payload, references, status = _prompt(original_question, project_mode, context, retrieval, instruction)
     if not references:
         return AnswerResult("I couldn’t fit citable project evidence into the answer context.", (), "missing")
     try:
         answer = generate_text(
-            _SYSTEM_MESSAGE, payload, temperature=0.2, max_completion_tokens=2048,
+            instruction, payload, temperature=0.2, max_completion_tokens=2048,
             on_usage=_log_answer_usage,
         )
         answer = _CITATION_FORMAT.sub(

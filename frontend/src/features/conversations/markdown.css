@@ -1,0 +1,21 @@
+@reference "../../index.css";
+
+.answer-markdown {
+  @apply min-w-0 space-y-3 leading-relaxed;
+  overflow-wrap: anywhere;
+}
+.answer-markdown :is(h1,h2,h3,h4,h5,h6) { @apply mt-4 font-semibold; }
+.answer-markdown h1 { @apply text-2xl; }
+.answer-markdown h2 { @apply text-xl; }
+.answer-markdown h3 { @apply text-lg; }
+.answer-markdown ul { @apply list-disc pl-6; }
+.answer-markdown ol { @apply list-decimal pl-6; }
+.answer-markdown blockquote { @apply border-l-2 border-primary pl-4 text-muted-foreground; }
+.answer-markdown a { @apply text-primary underline underline-offset-2; }
+.answer-markdown .citation { @apply rounded bg-secondary px-1 font-mono text-xs text-primary no-underline; }
+.answer-markdown :not(pre) > code { @apply rounded bg-secondary px-1 py-0.5 font-mono text-sm; }
+.answer-markdown table { @apply w-full border-collapse text-left text-sm; }
+.answer-markdown :is(th,td) { @apply border px-3 py-2 align-top; }
+.answer-markdown th { @apply bg-secondary; }
+.answer-markdown hr { @apply my-4 border-border; }
+

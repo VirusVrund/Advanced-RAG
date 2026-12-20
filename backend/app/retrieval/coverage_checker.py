@@ -1,15 +1,15 @@
 """Assess whether selected retrieval chunks answer each query in a plan."""
 
 import json
-from typing import Annotated, Literal
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from app.retrieval.query_planner import QueryPlan
 from app.retrieval.retrieval_pipeline import RetrievalPipelineResult
+from app.schemas.message import CoverageStatus
 from app.services.llm_service import LLMError, generate_structured
 
-CoverageStatus = Literal["sufficient", "partial", "missing"]
 _NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 _SYSTEM_MESSAGE = """Assess evidence coverage for each retrieval query in the supplied
@@ -122,13 +122,19 @@ def check_coverage(plan: QueryPlan, retrieval: RetrievalPipelineResult) -> Cover
     ]
     payload = json.dumps({
         "original_query": plan.original_query,
+        **({"selected_file_path": plan.file_path} if plan.file_path is not None else {}),
         "standalone_query": plan.standalone_query,
         "retrieval_queries": queries,
         "chunks": chunks,
     }, ensure_ascii=False)
+    instruction = _SYSTEM_MESSAGE
+    if plan.file_path is not None:
+        instruction += ("\nAssess the full original request using only evidence from selected_file_path. "
+                        "Describe gaps in that evidence without drawing repository-wide conclusions. "
+                        "Suggest a follow-up only if searching the same file could help.")
     try:
         output = generate_structured(
-            _SYSTEM_MESSAGE, payload, _CoverageOutput, temperature=0.1,
+            instruction, payload, _CoverageOutput, temperature=0.1,
             max_completion_tokens=3072,
         )
         assessments = _validate_assessments(output, queries, {row["chunk_id"] for row in chunks})

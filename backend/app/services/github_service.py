@@ -181,6 +181,8 @@ def _git_prefix(git_executable: str, hooks_directory: Path) -> list[str]:
         "-c",
         "protocol.allow=never",
         "-c",
+        "core.longpaths=true",
+        "-c",
         "protocol.https.allow=always",
     ]
 
@@ -199,7 +201,7 @@ def _remove_temporary_path(path: Path | None, *, directory: bool) -> None:
 
 
 def clone_public_repository(
-    repository_url: str, user_id: UUID, project_id: UUID
+    repository_url: str, user_id: UUID, project_id: UUID, *, generation: UUID | None = None, branch: str | None = None
 ) -> GitHubCloneResult:
     """Shallow-clone a public GitHub repository into managed storage without running its code."""
     normalized_url = normalize_github_repository_url(repository_url)
@@ -209,6 +211,9 @@ def clone_public_repository(
         raise GitInstallationError("Git is not installed or is not available on PATH.")
 
     project_directory = create_project_storage_directory(user_id, project_id)
+    if generation is not None:
+        project_directory = project_directory / f"update-{generation.hex}"
+        project_directory.mkdir(exist_ok=False)
     staging_directory: Path | None = None
     global_config: Path | None = None
     hooks_directory: Path | None = None
@@ -235,6 +240,7 @@ def clone_public_repository(
                     "--depth",
                     "1",
                     "--no-recurse-submodules",
+                    *(["--branch", branch] if branch else []),
                     "--",
                     normalized_url,
                     str(staging_directory),
@@ -292,10 +298,10 @@ def clone_public_repository(
         if revision_result.returncode != 0 or not _validate_commit_sha(commit_sha):
             raise GitHubCloneError("The cloned repository did not provide a valid commit.")
 
-        stored_directory_name = f"github-{uuid4().hex}"
+        stored_directory_name = "repository" if generation else f"github-{uuid4().hex}"
         stored_directory = project_directory / stored_directory_name
         storage_reference = (
-            f"storage://{user_id}/{project_id}/{stored_directory_name}"
+            f"storage://{user_id}/{project_id}/" + (f"update-{generation.hex}/" if generation else "") + stored_directory_name
         )
         os.replace(staging_directory, stored_directory)
         staging_directory = None
@@ -310,7 +316,7 @@ def clone_public_repository(
         _remove_temporary_path(hooks_directory, directory=True)
 
 
-def get_remote_default_branch_commit(repository_url: str) -> str:
+def get_remote_default_branch_commit(repository_url: str, *, branch: str | None = None) -> str:
     """Retrieve the public repository's default-branch commit SHA using git ls-remote."""
     normalized_url = normalize_github_repository_url(repository_url)
     timeout = _get_clone_timeout()
@@ -331,7 +337,7 @@ def get_remote_default_branch_commit(repository_url: str) -> str:
             "--symref",
             "--",
             normalized_url,
-            "HEAD",
+            f"refs/heads/{branch}" if branch else "HEAD",
         ]
         try:
             result = subprocess.run(
@@ -366,7 +372,7 @@ def get_remote_default_branch_commit(repository_url: str) -> str:
             fields = line.split("\t")
             if (
                 len(fields) == 2
-                and fields[1] == "HEAD"
+                and fields[1] == (f"refs/heads/{branch}" if branch else "HEAD")
                 and _validate_commit_sha(fields[0])
             ):
                 commit_sha = fields[0]

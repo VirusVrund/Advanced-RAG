@@ -16,6 +16,11 @@ class Message(Base):
         CheckConstraint(
             "role IN ('user', 'assistant')", name="ck_messages_role"
         ),
+        CheckConstraint(
+            "coverage_status IS NULL OR "
+            "(role = 'assistant' AND coverage_status IN ('sufficient', 'partial', 'missing'))",
+            name="ck_messages_coverage_status",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -28,6 +33,7 @@ class Message(Base):
     )
     role: Mapped[str] = mapped_column(String(20), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    coverage_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

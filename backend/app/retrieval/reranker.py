@@ -10,6 +10,8 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.services.project_lifecycle import revision_reader
+
 from app.embeddings.embedding_service import model_inference_lock
 from app.embeddings.vector_store import VectorStore, validate_top_k
 from app.retrieval import hybrid_retriever, sparse_retriever
@@ -196,6 +198,7 @@ def rerank(
     return results
 
 
+@revision_reader
 def retrieve(
     db: Session,
     *,

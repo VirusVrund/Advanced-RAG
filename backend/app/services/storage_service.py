@@ -1,5 +1,6 @@
 import os
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 from typing import NamedTuple
@@ -90,8 +91,8 @@ def _ensure_project_directory(
     directory = root
     for component in (str(user_id), str(project_id)):
         directory = directory / component
-        if directory.is_symlink():
-            raise StoragePathError("Storage directories must not be symbolic links.")
+        if directory.is_symlink() or directory.is_junction() or directory.is_mount():
+            raise StoragePathError("Storage directories must not redirect to another location.")
         if not directory.exists():
             if not create:
                 return None
@@ -99,7 +100,7 @@ def _ensure_project_directory(
         if not directory.is_dir():
             raise StoragePathError("A storage path component is not a directory.")
         resolved_directory = directory.resolve()
-        if not _is_within_root(resolved_directory, root):
+        if resolved_directory != directory or not _is_within_root(resolved_directory, root):
             raise StoragePathError(
                 "A storage directory resolves outside the storage root."
             )
@@ -199,7 +200,49 @@ def delete_project_storage(user_id: UUID, project_id: UUID) -> None:
     directory = _ensure_project_directory(user_id, project_id, create=False)
     if directory is None:
         return
-    shutil.rmtree(directory)
+    _remove_storage_directory(directory)
+
+
+def delete_source_directory(user_id: UUID, project_id: UUID, name: str) -> None:
+    _validate_filename(name)
+    directory = _ensure_project_directory(user_id, project_id, create=False)
+    if directory is None:
+        return
+    child = directory / name
+    if child.is_symlink() or child.is_junction() or child.is_mount() or child.resolve() != child:
+        raise StoragePathError("Unsafe managed source directory.")
+    if child.exists():
+        _remove_storage_directory(child)
+
+
+def _remove_storage_directory(directory: Path) -> None:
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    # Refuse mounted subtrees. rmtree unlinks contained symlinks and does not
+    # descend into Windows junctions; neither should the preflight walk.
+    for parent, folders, _ in os.walk(directory, onerror=raise_walk_error):
+        for name in folders.copy():
+            child = Path(parent, name)
+            if child.is_symlink() or child.is_junction():
+                folders.remove(name)
+            elif child.is_mount() or child.resolve() != child:
+                raise StoragePathError("Project storage contains a redirected directory.")
+
+    def retry_readonly_file(function, path, error):
+        # Git packfiles on Windows may have the read-only attribute. Never
+        # change permissions through a link or on an inode shared with another file.
+        if os.name == "nt" and function is os.unlink and isinstance(error, PermissionError):
+            info = os.lstat(path)
+            if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    and info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+                os.chmod(path, stat.S_IWRITE)
+                function(path)
+                return
+        raise error
+
+    shutil.rmtree(directory, onexc=retry_readonly_file)
 
 
 def move_project_storage_to_temporary(

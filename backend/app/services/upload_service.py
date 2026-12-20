@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.models.ingestion_job import IngestionJob
 from app.models.project import Project
+from app.services.project_lifecycle import ProjectBusyError
 from app.services.project_service import ProjectNotFoundError, get_project
 from app.services.storage_service import (
     StoredFileNotFoundError,
@@ -146,11 +147,15 @@ async def upload_project_document(
     if locked_project is None:
         raise ProjectNotFoundError("Project not found.")
     project = locked_project
+    if project.status == "deleting":
+        raise ProjectBusyError("Project deletion is in progress.")
 
     if project.mode != "documentation" or project.source_type != "uploaded_file":
         raise ProjectUploadNotAllowedError(
             "Uploads are allowed only for documentation projects using uploaded_file."
         )
+    if project.status == "ready":
+        raise UploadedSourceAlreadyExistsError("Use indexed document replacement for a ready project.")
     if list_project_files(user_id, project_id):
         raise UploadedSourceAlreadyExistsError(
             "A source file has already been uploaded for this project."

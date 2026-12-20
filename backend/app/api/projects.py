@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Iterator
 from typing import Annotated, NoReturn
 from uuid import UUID
 
@@ -17,11 +18,12 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
 from app.core.database import SessionLocal, get_db
+from app.embeddings.vector_store import VectorStore, VectorStoreError
 from app.ingestion.pipeline import run_ingestion_pipeline
 from app.models.ingestion_job import IngestionJob
 from app.models.project import Project
 from app.models.user import User
-from app.schemas.project import ProjectCreate, ProjectResponse, ProjectUpdate
+from app.schemas.project import IndexedFileResponse, ProjectCreate, ProjectResponse, ProjectUpdate
 from app.schemas.ingestion_job import IngestionJobResponse
 from app.services.ingestion_service import (
     ActiveIngestionJobExistsError,
@@ -36,6 +38,7 @@ from app.services.ingestion_service import (
 from app.services.project_service import (
     InvalidProjectSourceError,
     ProjectAlreadyConnectedError,
+    ProjectCleanupError,
     ProjectDeletionNotAllowedError,
     ProjectNotFoundError,
     ProjectSyncNotAllowedError,
@@ -67,10 +70,19 @@ from app.services.upload_service import (
     upload_project_document,
 )
 from app.services.storage_service import StoragePathError
+from app.services.project_lifecycle import project_activity
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/projects", tags=["projects"])
+
+
+def _project_activity(
+    project_id: UUID, current_user: Annotated[User, Depends(get_current_user)],
+) -> Iterator[None]:
+    # Keep deletion out of file listing and post-commit source cleanup.
+    with project_activity(current_user.id, project_id):
+        yield
 
 
 def _raise_database_error(operation: str) -> NoReturn:
@@ -130,6 +142,34 @@ def read_project(
         _raise_database_error("retrieval")
 
 
+@router.get("/{project_id}/files", response_model=list[IndexedFileResponse], dependencies=[Depends(_project_activity)])
+def list_indexed_files(
+    project_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+) -> list[IndexedFileResponse]:
+    """List the repository files represented in a ready project's index."""
+    try:
+        user_id = current_user.id
+        project = get_project(db, user_id, project_id)
+        if project.mode != "code":
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "File listing requires a code project.")
+        if project.status != "ready":
+            raise HTTPException(status.HTTP_409_CONFLICT, "Project is not ready.")
+        generation = project.active_generation
+        db.rollback()  # Release the read transaction before scanning the vector index.
+        return VectorStore().at_generation(user_id, project_id, generation).list_project_files(user_id=user_id, project_id=project_id)
+    except ProjectNotFoundError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Project not found.") from exc
+    except VectorStoreError:
+        logger.exception("Indexed project file listing failed.")
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Indexed project files are unavailable."
+        ) from None
+    except SQLAlchemyError:
+        _raise_database_error("indexed file listing")
+
+
 @router.patch("/{project_id}", response_model=ProjectResponse)
 def edit_project(
     project_id: UUID,
@@ -175,18 +215,17 @@ def remove_project(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
-    except (StoragePathError, OSError):
-        logger.exception("Filesystem error during project deletion.")
+    except ProjectCleanupError:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Project deletion could not be completed.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Project cleanup is incomplete. Retry deletion.",
         ) from None
     except SQLAlchemyError:
         _raise_database_error("deletion")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.post("/{project_id}/upload", response_model=ProjectResponse)
+@router.post("/{project_id}/upload", response_model=ProjectResponse, dependencies=[Depends(_project_activity)])
 async def upload_project_source(
     project_id: UUID,
     file: Annotated[UploadFile, File()],
@@ -235,7 +274,7 @@ async def upload_project_source(
         _raise_database_error("document upload")
 
 
-@router.put("/{project_id}/source", response_model=ProjectResponse)
+@router.put("/{project_id}/source", response_model=ProjectResponse, dependencies=[Depends(_project_activity)])
 async def replace_project_source(
     project_id: UUID,
     file: Annotated[UploadFile, File()],
@@ -284,6 +323,7 @@ async def replace_project_source(
 
 @router.post(
     "/{project_id}/connect-github",
+    dependencies=[Depends(_project_activity)],
     response_model=ProjectResponse,
 )
 def connect_github(
@@ -333,7 +373,7 @@ def connect_github(
         _raise_database_error("GitHub connection")
 
 
-@router.post("/{project_id}/sync", response_model=ProjectResponse)
+@router.post("/{project_id}/sync", response_model=ProjectResponse, dependencies=[Depends(_project_activity)])
 def sync_github(
     project_id: UUID,
     current_user: Annotated[User, Depends(get_current_user)],
@@ -415,6 +455,7 @@ def ingest_project(
         project = get_project(db, user_id, project_id)
         job = create_ingestion_job(db, project.id)
         response = IngestionJobResponse.model_validate(job)
+        db.rollback()
     except (ProjectNotFoundError, IngestionProjectNotFoundError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

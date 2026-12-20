@@ -9,12 +9,14 @@ from uuid import UUID
 from rank_bm25 import BM25Okapi
 from sqlalchemy.orm import Session
 
+from app.services.project_lifecycle import revision_reader
+
 from app.embeddings.vector_store import (
     VectorStore,
     VectorStoreError,
     resolve_top_k,
 )
-from app.retrieval.dense_retriever import get_ready_project_mode
+from app.retrieval.dense_retriever import get_ready_project_snapshot
 
 _COMPOUND = re.compile(r"\w+(?:[./\\]\w+)*")
 _PATH_SEPARATOR = re.compile(r"[/\\]")
@@ -72,23 +74,26 @@ class SparseRetriever:
             raise ValueError("max_cached_projects must be a positive integer.")
         self._store = vector_store
         self._capacity = max_cached_projects
-        self._cache: OrderedDict[tuple[UUID, UUID], _Index] = OrderedDict()
+        self._cache: OrderedDict[tuple[UUID, UUID, UUID | None], _Index] = OrderedDict()
         self._lock = Lock()
 
     def invalidate_project(self, *, user_id: UUID, project_id: UUID) -> None:
         """Remove a project's cached index so the next retrieval rebuilds it."""
         with self._lock:
-            self._cache.pop((user_id, project_id), None)
+            for key in list(self._cache):
+                if key[:2] == (user_id, project_id):
+                    del self._cache[key]
 
-    def _get_index(self, user_id: UUID, project_id: UUID, mode: str) -> _Index:
-        key = (user_id, project_id)
+    def _get_index(self, user_id: UUID, project_id: UUID, mode: str, generation: UUID | None = None) -> _Index:
+        key = (user_id, project_id, generation)
         with self._lock:
             if key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key]
             if self._store is None:
                 self._store = VectorStore()
-            rows = self._store.get_project_chunks(
+            store = self._store.at_generation(user_id, project_id, generation)
+            rows = store.get_project_chunks(
                 user_id=user_id, project_id=project_id, include_embeddings=False,
             )
             chunks = []
@@ -119,29 +124,38 @@ class SparseRetriever:
                 self._cache.popitem(last=False)
             return index
 
+    @revision_reader
     def retrieve(
         self, db: Session, *, user_id: UUID, project_id: UUID, query: str,
-        top_k: int | None = None,
+        top_k: int | None = None, file_path: str | None = None,
     ) -> list[SparseRetrievalResult]:
         top_k = resolve_top_k(top_k)
         if not isinstance(query, str) or not query.strip():
             raise ValueError("Query must be a non-empty string.")
-        project_mode = get_ready_project_mode(db, user_id, project_id)
+        project_mode, generation = get_ready_project_snapshot(db, user_id, project_id)
 
         query_terms = set(tokenize(query))
         if not query_terms:
             return []
-        index = self._get_index(user_id, project_id, project_mode)
+        index = self._get_index(user_id, project_id, project_mode, generation)
         if index.model is None:
             return []
-        scores = index.model.get_scores(sorted(query_terms))
+        if file_path is None:
+            eligible = range(len(index.chunks))
+            scores = index.model.get_scores(sorted(query_terms))
+        else:
+            eligible = [
+                i for i, chunk in enumerate(index.chunks)
+                if chunk.metadata.get("file_path") == file_path
+            ]
+            if not eligible:
+                return []
+            scores = index.model.get_batch_scores(sorted(query_terms), eligible)
         # Real term matches can have zero or negative BM25 scores in small corpora.
         matches = [
-            (float(score), chunk)
-            for score, chunk, frequencies in zip(
-                scores, index.chunks, index.model.doc_freqs, strict=True,
-            )
-            if not query_terms.isdisjoint(frequencies)
+            (float(score), index.chunks[i])
+            for i, score in zip(eligible, scores, strict=True)
+            if not query_terms.isdisjoint(index.model.doc_freqs[i])
         ]
         matches.sort(key=lambda match: (-match[0], match[1].vector_id))
         return [

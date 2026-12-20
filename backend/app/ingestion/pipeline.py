@@ -4,6 +4,7 @@ The caller supplies a dedicated session and an authenticated owner ID. This
 module does not schedule jobs or expose an HTTP interface.
 """
 
+import hashlib
 import logging
 import os
 from dataclasses import dataclass
@@ -105,6 +106,36 @@ def _batch_size() -> int:
     return size
 
 
+def document_chunks(document):
+    extracted = extract_document(document, source_root=document.parent)
+    cleaned = preprocess_extracted_content(extracted)
+    if cleaned.replacement_character_reports:
+        logger.warning("Document contains Unicode replacement characters.")
+    chunks = chunk_content_units(cleaned.content_units)
+    return chunks
+
+
+def repository_chunks(repository, file):
+    # Discovery provides repository-relative paths. Recheck containment and
+    # symlinks before reading in case the filesystem changed after discovery.
+    relative = PurePosixPath(file.file_path)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise IngestionPipelineError("Invalid discovered file path.")
+    path = repository.joinpath(*relative.parts)
+    if any(repository.joinpath(*relative.parts[:i]).is_symlink()
+           for i in range(1, len(relative.parts) + 1)):
+        raise IngestionPipelineError("A repository file became a symbolic link.")
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(repository.resolve()) or not resolved.is_file():
+        raise IngestionPipelineError("A repository file is outside managed storage.")
+    content = resolved.read_bytes()
+    if file.file_category == "source_code":
+        chunks = chunk_code(parse_source(file, content))
+    else:
+        chunks = chunk_repository_text(file, content)
+    return chunks
+
+
 def run_ingestion_pipeline(
     db: Session, job_id: UUID, *, user_id: UUID,
     vector_store: VectorStore | None = None,
@@ -139,9 +170,11 @@ def run_ingestion_pipeline(
         _validate_project_source(project)
         db.rollback()
 
+        revision = source.revision
         if source.mode == "documentation":
             filename = source.location.rsplit("/", 1)[-1]
             document = get_project_file_path(source.user_id, source.project_id, filename)
+            revision = hashlib.sha256(document.read_bytes()).hexdigest()
             total_files = 1
             files = [None]
         else:
@@ -153,38 +186,16 @@ def run_ingestion_pipeline(
         db.rollback()
 
         for file in files:
-            if file is None:
-                extracted = extract_document(document, source_root=document.parent)
-                cleaned = preprocess_extracted_content(extracted)
-                if cleaned.replacement_character_reports:
-                    logger.warning("Document contains Unicode replacement characters for job %s.", job_id)
-                chunks = chunk_content_units(cleaned.content_units)
-            else:
-                # Discovery provides repository-relative paths. Recheck containment and
-                # symlinks before reading in case the filesystem changed after discovery.
-                relative = PurePosixPath(file.file_path)
-                if relative.is_absolute() or ".." in relative.parts:
-                    raise IngestionPipelineError("Invalid discovered file path.")
-                path = repository.joinpath(*relative.parts)
-                if any(repository.joinpath(*relative.parts[:i]).is_symlink()
-                       for i in range(1, len(relative.parts) + 1)):
-                    raise IngestionPipelineError("A repository file became a symbolic link.")
-                resolved = path.resolve(strict=True)
-                if not resolved.is_relative_to(repository.resolve()) or not resolved.is_file():
-                    raise IngestionPipelineError("A repository file is outside managed storage.")
-                content = resolved.read_bytes()
-                if file.file_category == "source_code":
-                    chunks = chunk_code(parse_source(file, content))
-                else:
-                    chunks = chunk_repository_text(file, content)
+            chunks = document_chunks(document) if file is None else repository_chunks(repository, file)
 
+            digest = hashlib.sha256((repository / file.file_path).read_bytes()).hexdigest() if file else None
             generated += len(chunks)
             for offset in range(0, len(chunks), size):
                 embedded = embed_chunks(chunks[offset:offset + size])
                 store.upsert_chunks(
                     embedded, user_id=source.user_id, project_id=source.project_id,
                     mode=source.mode, source_type=source.source_type,
-                    source_revision=source.revision,
+                    source_revision=revision, file_digest=digest, file_chunk_count=len(chunks),
                 )
                 stored += len(embedded)
             processed += 1
@@ -196,7 +207,7 @@ def run_ingestion_pipeline(
         if store.count_project_chunks(user_id=source.user_id, project_id=source.project_id) != stored:
             raise IngestionPipelineError("Stored chunk count does not match generated chunks.")
         completion_attempted = True
-        complete_ingestion_job(db, job_id)
+        complete_ingestion_job(db, job_id, revision=revision)
         db.rollback()
         return IngestionPipelineResult(job_id, total_files, processed, generated, stored)
     except Exception as exc:

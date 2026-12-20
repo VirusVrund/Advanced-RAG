@@ -2,11 +2,12 @@ import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.models.ingestion_job import IngestionJob
 from app.models.project import Project
+from app.services.project_lifecycle import ProjectBusyError, project_activity
 from app.schemas.project import ProjectCreate, ProjectUpdate
 from app.services.github_service import (
     GitHubCloneResult,
@@ -20,12 +21,7 @@ from app.services.github_service import (
     permanently_delete_stored_repository,
     restore_stored_repository,
 )
-from app.services.storage_service import (
-    ProjectStorageMove,
-    move_project_storage_to_temporary,
-    permanently_delete_moved_project_storage,
-    restore_project_storage,
-)
+from app.services.storage_service import delete_project_storage
 
 _COMPATIBLE_SOURCE_TYPES = {
     "code": {"github_repo"},
@@ -132,59 +128,62 @@ def update_project(
     return project
 
 
+class ProjectCleanupError(RuntimeError):
+    """External cleanup failed; the durable deletion marker permits a retry."""
+
+
 def delete_project(db: Session, user_id: UUID, project_id: UUID) -> None:
-    project = get_project(db, user_id, project_id)
-    project = db.scalar(
-        select(Project)
-        .where(
-            Project.id == project.id,
-            Project.user_id == user_id,
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if project is None:
-        raise ProjectNotFoundError("Project not found.")
-    if project.status != "pending":
-        raise ProjectDeletionNotAllowedError(
-            "Only pending projects can be deleted."
-        )
+    from app.embeddings.vector_store import VectorStore
+    from app.retrieval.sparse_retriever import invalidate_project
 
-    has_ingestion_job = db.scalar(
-        select(IngestionJob.id)
-        .where(IngestionJob.project_id == project.id)
-        .limit(1)
-    )
-    if has_ingestion_job is not None:
-        raise ProjectDeletionNotAllowedError(
-            "Projects with ingestion jobs cannot be deleted."
-        )
-
-    storage_move: ProjectStorageMove | None = None
-    try:
-        storage_move = move_project_storage_to_temporary(user_id, project_id)
-        db.delete(project)
-        db.commit()
-    except Exception:
+    with project_activity(user_id, project_id, deleting=True):
         try:
+            project = get_project(db, user_id, project_id, lock=True)
+            if project.status not in {"pending", "ready", "failed", "deleting"} or db.scalar(
+                select(IngestionJob.id).where(
+                    IngestionJob.project_id == project_id,
+                    IngestionJob.status.in_(("queued", "processing")),
+                ).limit(1)
+            ) is not None:
+                raise ProjectDeletionNotAllowedError("Cannot delete a project during ingestion.")
+            project.status = "deleting"
+            db.commit()
+        except Exception:
             db.rollback()
-        except Exception:
-            logger.exception("Failed to roll back project deletion transaction.")
-        if storage_move is not None:
-            try:
-                restore_project_storage(storage_move)
-            except Exception:
-                logger.exception(
-                    "Failed to restore project storage after deletion failure."
-                )
-        raise
-    if storage_move is not None:
+            raise
+
+        stage = "vectors"
         try:
-            permanently_delete_moved_project_storage(storage_move)
+            store = VectorStore()
+            store.delete_project_chunks(user_id=user_id, project_id=project_id)
+            generations = db.scalars(select(IngestionJob.id).where(
+                IngestionJob.project_id == project_id, IngestionJob.kind != "initial",
+            )).all()
+            db.rollback()
+            for generation in generations:
+                store.drop_generation(user_id, project_id, generation)
+            if store.count_project_chunks(user_id=user_id, project_id=project_id):
+                raise ProjectCleanupError("Project vectors remain.")
+            stage = "bm25"
+            invalidate_project(user_id=user_id, project_id=project_id)
+            stage = "storage"
+            delete_project_storage(user_id, project_id)
+        except Exception as error:
+            logger.error("Project cleanup failed project_id=%s stage=%s error_type=%s",
+                         project_id, stage, type(error).__name__)
+            raise ProjectCleanupError("Project cleanup is incomplete. Retry deletion.") from None
+
+        try:
+            # Use the database FK cascades, including the branch/anchor relationships.
+            deleted = db.execute(delete(Project).where(
+                Project.id == project_id, Project.user_id == user_id, Project.status == "deleting",
+            ).returning(Project.id)).scalar_one()
+            db.commit()
         except Exception:
-            logger.exception(
-                "Project was deleted from the database, but its storage cleanup failed."
-            )
+            db.rollback()
+            logger.error("Project deletion finalization failed project_id=%s", project_id)
+            raise
+        logger.info("Project cleanup completed project_id=%s", deleted)
 
 
 def connect_github_project(
@@ -203,6 +202,8 @@ def connect_github_project(
     )
     if project is None:
         raise ProjectNotFoundError("Project not found.")
+    if project.status == "deleting":
+        raise ProjectBusyError("Project deletion is in progress.")
     if project.mode != "code" or project.source_type != "github_repo":
         raise InvalidProjectSourceError(
             "GitHub repositories can only be connected to code projects."

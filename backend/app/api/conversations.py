@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.dependencies import get_current_user
 from app.core.database import get_db
 from app.embeddings.embedding_service import EmbeddingInputTooLongError
+from app.embeddings.vector_store import VectorStoreError
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.user import User
@@ -21,7 +22,8 @@ from app.schemas.conversation import (
     ConversationUpdate,
 )
 from app.schemas.message import ChatRequest, MessageResponse
-from app.services.chat_service import ChatResponse, process_chat_message
+from app.services.chat_service import ChatResponse, InvalidFileScopeError, process_chat_message
+from app.services.project_lifecycle import ProjectBusyError
 from app.services.conversation_service import (
     ConversationBranchNotAllowedError,
     ConversationNotFoundError,
@@ -272,6 +274,7 @@ def chat(
         db.rollback()
         return process_chat_message(
             db, user_id, project_id, conversation_id, chat_request.question,
+            file_path=chat_request.file_path,
         )
     except (ProjectNotFoundError, ConversationNotFoundError, MessageNotFoundError):
         raise HTTPException(
@@ -283,6 +286,13 @@ def chat(
             status_code=status.HTTP_409_CONFLICT,
             detail="Project is not ready for chat.",
         ) from None
+    except InvalidFileScopeError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
+    except ProjectBusyError:
+        raise
+    except VectorStoreError:
+        logger.error("Chat vector store operation failed.")
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Project index is unavailable.") from None
     except (InvalidMessageError, ConversationBranchNotAllowedError):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

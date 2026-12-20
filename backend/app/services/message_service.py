@@ -9,7 +9,7 @@ from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.message_source import MessageSource
 from app.models.project import Project
-from app.schemas.message import MessageSourceCreate
+from app.schemas.message import CoverageStatus, MessageSourceCreate
 from app.services.conversation_service import ConversationNotFoundError
 from app.services.project_service import ProjectNotFoundError
 
@@ -69,6 +69,7 @@ def create_message(
     *,
     commit: bool = True,
     created_at: datetime | None = None,
+    coverage_status: CoverageStatus | None = None,
 ) -> Message:
     """Store a message, or flush it into a transaction managed by the caller."""
     try:
@@ -86,6 +87,7 @@ def create_message(
             conversation_id=conversation.id,
             role=role,
             content=content,
+            coverage_status=coverage_status,
         )
         if created_at is not None:
             message.created_at = created_at

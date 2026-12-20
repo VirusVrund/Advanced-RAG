@@ -7,6 +7,8 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.services.project_lifecycle import revision_reader
+
 from app.embeddings.vector_store import VectorStore, validate_top_k
 from app.retrieval import hybrid_retriever, reranker, sparse_retriever
 from app.retrieval.dense_retriever import get_ready_project_mode
@@ -104,6 +106,7 @@ def _select_for_coverage(
     return sorted(selected, key=lambda chunk: chunk.reranked_rank)
 
 
+@revision_reader
 def run_retrieval_pipeline(
     db: Session,
     *,
@@ -142,6 +145,7 @@ def run_retrieval_pipeline(
         matches = hybrid_retriever.retrieve(
             db, user_id=user_id, project_id=project_id, query=query,
             top_k=candidates_per_query, vector_store=vector_store, sparse=sparse,
+            file_path=plan.file_path,
         )
         counts.append(len(matches))
         if not matches:

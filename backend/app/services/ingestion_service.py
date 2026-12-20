@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models.ingestion_job import IngestionJob
 from app.models.project import Project
+from app.services.project_lifecycle import ProjectBusyError
 from app.services.github_service import (
     GitHubStoredRepositoryError,
     find_stored_repository_reference,
@@ -151,6 +152,8 @@ def create_ingestion_job(db: Session, project_id: UUID) -> IngestionJob:
     """Queue initial ingestion or an eligible retry for a stored source."""
     try:
         project = _lock_project(db, project_id)
+        if project.status == "deleting":
+            raise ProjectBusyError("Project deletion is in progress.")
         if project.status == "ready" or db.scalar(
             select(IngestionJob.id)
             .where(
@@ -242,12 +245,14 @@ def update_ingestion_progress(
         raise
 
 
-def complete_ingestion_job(db: Session, job_id: UUID) -> IngestionJob:
+def complete_ingestion_job(db: Session, job_id: UUID, *, revision: str | None = None) -> IngestionJob:
     """Complete a processing job and mark its project ready."""
     try:
         project, job = _lock_job_and_project(db, job_id)
         _transition_job(job, "completed")
         job.completed_at = datetime.now(timezone.utc)
+        if revision is not None:
+            project.source_revision = revision
         project.status = "ready"
         project.updated_at = datetime.now(timezone.utc)
         db.commit()
