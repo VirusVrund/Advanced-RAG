@@ -264,15 +264,16 @@ def complete_ingestion_job(db: Session, job_id: UUID, *, revision: str | None = 
 
 
 def fail_ingestion_job(
-    db: Session, job_id: UUID, error_message: str
+    db: Session, job_id: UUID, error_message: str, *, has_active_index: bool = False
 ) -> IngestionJob:
-    """Fail a queued or processing job and mark its project failed."""
+    """Record failure atomically, keeping an already indexed project available."""
     try:
         project, job = _lock_job_and_project(db, job_id)
         _transition_job(job, "failed")
         job.error_message = error_message
         job.completed_at = datetime.now(timezone.utc)
-        project.status = "failed"
+        if project.status != "deleting":
+            project.status = "ready" if has_active_index else "failed"
         project.updated_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(job)

@@ -22,10 +22,13 @@ if not app_logger.handlers:
 
 from app.api.updates import router as updates_router
 from app.ingestion.revision_update import recover_updates
+from app.ingestion.initial_recovery import recover_initial_jobs
 
 
 @asynccontextmanager
 async def lifespan(app):
+    # Finish the sweep before this worker can accept and queue new initial jobs.
+    recover_initial_jobs()
     Thread(target=recover_updates, name="recover-index-updates", daemon=True).start()
     yield
 

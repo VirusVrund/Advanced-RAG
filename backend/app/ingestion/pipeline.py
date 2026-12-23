@@ -39,6 +39,7 @@ from app.services.ingestion_service import (
     update_ingestion_progress,
 )
 from app.services.storage_service import get_project_file_path
+from app.services.project_lifecycle import project_activity
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,7 @@ def _claim_job(db: Session, job_id: UUID, user_id: UUID) -> _Source:
                 IngestionJob.id != job.id,
             )
         ).all()
-        if "completed" in previous or project.status == "ready":
+        if job.kind != "initial" or project.active_generation is not None or "completed" in previous or project.status == "ready":
             raise IngestionPipelineError("A successfully indexed project cannot be ingested again.")
         if any(status in {"queued", "processing"} for status in previous):
             raise IngestionPipelineError("Another ingestion job is active for this project.")
@@ -147,7 +148,16 @@ def run_ingestion_pipeline(
     """
     if not isinstance(user_id, UUID) or not isinstance(job_id, UUID):
         raise ValueError("user_id and job_id must be UUID objects.")
-    source = _claim_job(db, job_id, user_id)
+    project_id = db.scalar(select(IngestionJob.project_id).where(IngestionJob.id == job_id))
+    db.rollback()
+    if project_id is None:
+        raise IngestionJobNotFoundError("Ingestion job not found.")
+    with project_activity(user_id, project_id, wait=True):
+        source = _claim_job(db, job_id, user_id)
+        return _index_source(db, job_id, source, vector_store)
+
+
+def _index_source(db: Session, job_id: UUID, source: _Source, vector_store: VectorStore | None) -> IngestionPipelineResult:
     store = vector_store
     cleanup_allowed = False
     completion_attempted = False
